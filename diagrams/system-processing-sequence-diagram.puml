@@ -1,134 +1,126 @@
 @startuml
 
-title Система обработки фоновых задач внутренних сервисов
+title Система обработки фоновых задач
 
 actor "Источник\nBilling / HR / Analytics" as Source
 control "Диспетчер постановки" as DP
 queue "Буфер" as Buffer
 control "Диспетчер выбора" as DV
 participant "Worker" as Worker
+control "Движок моделирования" as Engine
+participant "Календарь событий" as Calendar
+participant "Сбор статистики" as Statistics
 
 note over Source
-ИБ, ИЗ2 —
-бесконечные источники,
-равномерный закон генерации заявок
+ИБ — бесконечные источники.
+ИЗ2 — равномерные интервалы между генерациями.
+Приоритеты: Billing = 1, HR = 2, Analytics = 3;
+меньший номер означает более высокий приоритет.
 end note
 
 note over Buffer
-Д1ОЗ1 — постановка по кольцу
-Д1ОО1 — отказ под указателем
+Д1ОЗ1 — запись по кольцу от putPointer.
+Д1ОО1 — вытеснение задачи под указателем.
 end note
 
 note over DV, Worker
-Д2Б4 — выбор заявки
-по приоритету источника
-
-Д2П2 — выбор worker
-по кольцу
+Д2Б4 — по одной задаче с наивысшим приоритетом;
+при равенстве — FIFO, затем меньший номер задачи.
+Д2П2 — поиск свободного worker по кольцу от workerPointer.
 end note
 
+== Шаг с генерацией задачи ==
 
-== Поступление новой заявки ==
+Engine -> Calendar: next()
+Calendar --> Engine: TaskGeneratedEvent(time, source)
+Engine -> Engine: Перейти ко времени события\nУчесть генерацию и присвоить задаче уникальный номер
+Engine -> Source: generateTask(taskId, currentTime)
+Source --> Engine: task в состоянии CREATED
+Engine -> Statistics: recordGenerated(task)
 
-Source -> DP: Новая задача
-
-DP -> Buffer: Найти свободное место по Д1ОЗ1\nПоиск начинается с текущего указателя\nи продолжается по буферу по кольцу
-
-alt Свободное место найдено
-
-    Buffer --> DP: Свободная позиция найдена
-    DP -> Buffer: Поместить задачу
-
-    note over Buffer
-    После постановки указатель
-    переходит на следующую позицию
+alt Лимит созданных задач ещё не достигнут
+    Engine -> Source: getNextGenerationTime(currentTime)
+    Source --> Engine: nextTime по ИЗ2
+    Engine -> Calendar: add(TaskGeneratedEvent(nextTime, source))
+else Лимит достигнут
+    Engine -> Calendar: cancelTaskGeneration()
+    note over Calendar
+    Удаляются только будущие генерации.
+    Завершения обслуживания сохраняются.
     end note
-
-else Выполнен полный обход буфера,\nсвободного места нет
-
-    Buffer --> DP: Буфер заполнен
-
-    DP -> Buffer: Выбить заявку под указателем\nпо Д1ОО1
-
-    Buffer --> DP: Заявка удалена
-
-    DP -> Buffer: Поместить новую задачу\nна освободившееся место
-
-    note over Buffer
-    Новая задача занимает место
-    выбитой заявки, после чего
-    указатель сдвигается дальше
-    end note
-
 end
 
-DP -> DV: Новая заявка помещена в буфер
+Engine -> DP: placeTask(task, currentTime)
+DP -> Buffer: put(task, currentTime)
+Buffer -> Buffer: Д1ОЗ1: искать свободное место по кольцу\nот putPointer, не более одного обхода
 
-
-== Попытка передать задачу на обработку ==
-
-DV -> Worker: Найти свободный worker по Д2П2\nПоиск начинается с текущего указателя\nи продолжается по worker'ам по кольцу
-
-alt Свободный worker найден
-
-    Worker --> DV: Свободный worker найден
-
-    note over DV, Worker
-    После выбора worker
-    указатель переходит
-    к следующему worker
-    end note
-
-    DV -> Buffer: Выбрать и извлечь одну заявку по Д2Б4\nс наиболее высоким приоритетом источника
-    Buffer --> DV: Выбранная задача извлечена из буфера
-
-    DV -> Worker: Передать задачу на обработку
-
-else Выполнен полный обход,\nвсе worker'ы заняты
-
-    Worker --> DV: Свободных worker'ов нет
-
-    note over Buffer
-    Заявка остаётся ждать
-    в буфере
-    end note
-
+alt Свободная позиция найдена
+    Buffer -> Buffer: Поместить задачу в найденную позицию\nи отметить время поступления в буфер\nСдвинуть putPointer за занятую позицию
+    Buffer --> DP: null — задача помещена, вытеснения нет
+else Буфер заполнен после полного обхода
+    Buffer -> Buffer: Д1ОО1: вытеснить задачу под putPointer\nи отметить её отказ\nПоместить новую задачу и отметить время поступления\nСдвинуть putPointer на следующую позицию по кольцу
+    Buffer --> DP: displacedTask в состоянии REJECTED
+    DP -> Statistics: recordRejected(displacedTask)
 end
 
+DP -> DV: dispatchAvailableTasks(currentTime)
 
-== Завершение обработки ==
+group Распределение задач в текущий момент времени
+    loop Пока есть свободные worker и ожидающие задачи
+        DV -> DV: Д2П2: начать поиск от workerPointer
+        loop До первого свободного worker, не более одного обхода
+            DV -> Worker: isFree() для очередного worker по кольцу
+            Worker --> DV: свободен / занят
+        end
 
-Worker -> Worker: Обработка задачи\nПЗ1 — экспоненциальное время обслуживания
+        DV -> Buffer: extractHighestPriority()
+        Buffer -> Buffer: Д2Б4: выбрать одну задачу по приоритету и FIFO\nИзвлечь задачу, освободив её позицию\nputPointer не менять
+        Buffer --> DV: task
 
-Worker -> DV: Worker освободился
+        DV -> Worker: startProcessing(task, currentTime)
+        Worker -> Worker: Принять задачу и отметить начало обслуживания\nОпределить длительность по ПЗ1 — экспоненциальный закон
+        Worker --> DV: endTime — время завершения обслуживания
+        DV -> DV: Сдвинуть workerPointer за назначенный worker по кольцу
+        DV -> Calendar: add(WorkerReleasedEvent(endTime, worker, task))
+    end
+end
 
-DV -> Buffer: Проверить наличие ожидающих заявок
-Buffer --> DV: Есть заявки / буфер пуст
+note over DV, Buffer
+Поиск без назначения не меняет workerPointer.
+end note
 
-alt В буфере есть заявки
-
-    DV -> Buffer: Выбрать и извлечь одну заявку по Д2Б4\nпо приоритету источника
-    Buffer --> DV: Выбранная задача извлечена из буфера
-
-    DV -> Worker: Выбрать свободный worker по Д2П2\nпоиск по кольцу от текущего указателя
-
-    Worker --> DV: Свободный worker найден
-
-    note over DV, Worker
-    Указатель выбора worker
-    сдвигается на следующую позицию
+alt В буфере остались задачи, все worker заняты
+    note over Buffer
+    Задачи ждут освобождения worker.
     end note
-
-    DV -> Worker: Передать задачу на обработку
-
 else Буфер пуст
-
     note over DV
-    Система ожидает
-    поступления новых заявок
+    Распределение на этом шаге завершено.
     end note
-
 end
 
+DP --> Engine: Постановка и попытка распределения завершены
+
+== Последующий шаг с завершением обслуживания ==
+
+Engine -> Calendar: next()
+Calendar --> Engine: WorkerReleasedEvent(time, worker, task)
+Engine -> Engine: Перейти ко времени события
+Engine -> Worker: finishProcessing(currentTime)
+Worker -> Worker: Отметить завершение задачи\nи освободить worker
+Worker --> Engine: Завершённая задача
+Engine -> Statistics: recordCompleted(task, worker)
+Engine -> DV: dispatchAvailableTasks(currentTime)
+
+ref over Buffer, Calendar
+Распределение по Д2Б4 и Д2П2, как показано выше.
+Если задач нет, распределение завершается;
+worker остаётся свободным, workerPointer не меняется.
+end ref
+
+note over Engine, Calendar
+После остановки генерации все оставшиеся задачи
+дообслуживаются до опустошения календаря.
+end note
 
 @enduml

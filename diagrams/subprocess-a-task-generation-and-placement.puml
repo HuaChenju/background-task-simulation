@@ -1,6 +1,6 @@
 @startuml
 
-title Подпроцесс А — генерация и постановка задачи
+title Подпроцесс А — генерация и постановка задачи в текущем коде
 
 skinparam activity {
     BackgroundColor White
@@ -11,91 +11,75 @@ skinparam activity {
 }
 skinparam ArrowColor Black
 
-|Источник|
-
+|SimulationEngine|
 start
+:Получить TaskGeneratedEvent из step;\ncurrentTime уже равен event.time;
+:Увеличить generatedTaskCount на 1;\nИспользовать его как глобальный taskId;
 
-:Получить событие TASK_GENERATED;
-:Создать новую задачу;
-:Записать в задачу источник,\nприоритет и createdAt;
-:Установить состояние CREATED;
+|Source|
+:Выполнить generateTask(taskId, currentTime);\nСоздать Task с sourceId, priority, createdAt\nи состоянием CREATED;
 
-:Определить интервал\nдо следующей генерации\nпо равномерному закону ИЗ2;
-:Вычислить время\nследующей генерации;
+|StatisticsCollector|
+:Выполнить recordGenerated(task);\nУвеличить generatedCount источника;
 
-|Календарь событий|
+|SimulationEngine|
+if (generatedTaskCount < taskLimit?) then (да)
+    |Source|
+    :Вычислить getNextGenerationTime(currentTime):\nравномерный интервал ИЗ2 плюс currentTime;
 
-:Добавить следующее событие\nTASK_GENERATED этого источника;
-
-|Сбор статистики|
-
-:Зафиксировать генерацию задачи;
-:Увеличить число сгенерированных задач\nсоответствующего источника;
-
-|Диспетчер постановки|
-
-:Принять новую задачу;
-:Запросить постановку задачи\nв буфер по Д1ОЗ1;
-
-|Буфер|
-
-:Начать поиск свободного места\nс текущего putPointer;
-:Проверять позиции буфера по кольцу;
-
-if (Свободное место найдено?) then (да)
-
-    :Поместить задачу\nв найденную позицию;
-    :Установить состояние IN_BUFFER;
-    :Записать bufferEnteredAt;
-    :Сдвинуть putPointer\nна следующую позицию;
-
-else (нет)
-
-    :Зафиксировать полный обход буфера;
-    :Выбить задачу под putPointer\nпо дисциплине Д1ОО1;
-    :Передать выбитую задачу\nдиспетчеру постановки;
-
-    |Диспетчер постановки|
-
-    :Установить выбитой задаче\nсостояние REJECTED;
-    :Записать rejectedAt;
-
-    |Сбор статистики|
-
-    :Зафиксировать отказ\nвыбитой задачи;
-    :Увеличить число отказов\nисточника выбитой задачи;
-
-    |Буфер|
-
-    :Поместить новую задачу\nна место выбитой;
-    :Установить новой задаче\nсостояние IN_BUFFER;
-    :Записать bufferEnteredAt;
-    :Сдвинуть putPointer\nна следующую позицию;
-
+    |EventCalendar|
+    :Добавить TaskGeneratedEvent\nдля этого источника;
+else (лимит достигнут)
+    |EventCalendar|
+    :Выполнить cancelTaskGeneration();\nУдалить будущие генерации всех источников;
+    note right
+    WORKER_RELEASED сохраняются.
+    Отмена не меняет currentTime.
+    Последняя созданная задача также поступает в буфер.
+    end note
 endif
 
-|Диспетчер постановки|
+|PlacementDispatcher|
+:Выполнить placeTask(task, currentTime);\nВызвать buffer.put(task, currentTime);
 
-:Уведомить диспетчер выбора\nо появлении задачи в буфере;
+|Buffer|
+:Проверить не более capacity позиций по Д1ОЗ1;\nИндекс = (putPointer + offset) % capacity;
 
-:Вызвать подпроцесс Б\n«Выбор, обслуживание\nи освобождение worker»\nс причиной «добавлена задача»;
+if (Свободная позиция найдена?) then (да)
+    :Вызвать task.markBuffered(currentTime);\nУстановить IN_BUFFER и bufferEnteredAt;
+    :Записать задачу в найденную позицию;\nputPointer = (позиция + 1) % capacity;
+    :Вернуть null из put:\nновая задача принята, вытеснения нет;
+else (полный буфер)
+    :Внутри put вызвать приватный\nreplaceUnderPointer(task, currentTime);
+    :Сохранить displacedTask = slots[putPointer];
+    :Вызвать task.markBuffered(currentTime);\nВызвать displacedTask.markRejected(currentTime);
+    :Заменить slots[putPointer] новой задачей;\nputPointer = (putPointer + 1) % capacity;
+    :Вернуть displacedTask из put;
+endif
 
-:Вернуться в основной\nсобытийный цикл;
+|PlacementDispatcher|
+:Получить результат buffer.put;
+if (Вернулась вытесненная задача?) then (да)
+    |StatisticsCollector|
+    :Выполнить recordRejected(displacedTask);\nУвеличить rejectedCount её источника;
+else (null)
+    |PlacementDispatcher|
+    :Продолжить без учёта отказа;
+endif
 
+|PlacementDispatcher|
+:Вызвать selectionDispatcher.dispatchAvailableTasks(currentTime);\nВыполнить распределение из подпроцесса Б;
+:Вернуть управление движку;
 stop
 
 legend
-ИЗ2 — равномерный закон генерации задач.
-
-Д1ОЗ1 — поиск свободного места по кольцу,
-начиная с текущего putPointer.
-
-Д1ОО1 — если свободного места нет,
-задача под putPointer выбивается,
-а новая задача занимает её позицию.
-
-Отказ получает выбитая задача,
-а не новая поступившая задача.
+ИБ — источник продолжает генерацию до лимита эксперимента.
+ИЗ2 — равномерное распределение интервалов генерации.
+Д1ОЗ1 — поиск позиции по кольцу внутри put.
+Д1ОО1 — вытеснение задачи под putPointer при полном буфере.
+put возвращает Task? — вытесненную задачу или null.
+Буфер меняет состояния задач, диспетчер учитывает отказ.
+Отказ получает вытесненная задача, новая принимается.
 endlegend
 
 @enduml

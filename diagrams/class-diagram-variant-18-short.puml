@@ -1,0 +1,118 @@
+@startuml
+
+title Сокращённая диаграмма классов — система обработки фоновых задач
+
+skinparam classAttributeIconSize 0
+hide empty members
+left to right direction
+
+enum TaskStatus {
+    CREATED
+    IN_BUFFER
+    PROCESSING
+    COMPLETED
+    REJECTED
+}
+
+enum EventType {
+    WORKER_RELEASED
+    TASK_GENERATED
+}
+
+class Task {
+    + id: Int
+    + sourceId: Int
+    + priority: Int
+    + createdAt: Double
+    + status: TaskStatus
+    + bufferEnteredAt: Double?
+    + serviceStartedAt: Double?
+    + completedAt: Double?
+    + rejectedAt: Double?
+}
+
+class Source {
+    + id: Int
+    + priority: Int
+    - minInterval: Double
+    - maxInterval: Double
+}
+
+class Buffer {
+    - capacity: Int
+    + putPointer: Int
+}
+
+class PlacementDispatcher
+
+class SelectionDispatcher {
+    + workerPointer: Int
+}
+
+class Worker {
+    + id: Int
+    - meanServiceTime: Double
+}
+
+abstract class ScheduledEvent {
+    + time: Double
+    {abstract} + type: EventType
+    + sequenceNumber: Int
+}
+
+class TaskGeneratedEvent
+class WorkerReleasedEvent
+
+class EventCalendar {
+    - nextSequenceNumber: Int
+}
+
+class SimulationEngine {
+    - taskLimit: Int
+    + currentTime: Double
+    - generatedTaskCount: Int
+}
+
+class StatisticsCollector {
+    - busyTimeByWorker: MutableMap<Int, Double>
+}
+
+class "StatisticsCollector.SourceStats" as SourceStats <<private nested>> {
+    + generatedCount: Int
+    + rejectedCount: Int
+    + completedCount: Int
+    + waitingTimeSum: Double
+    + waitingTimeSquaredSum: Double
+    + serviceTimeSum: Double
+    + serviceTimeSquaredSum: Double
+}
+
+Source ..> Task : создаёт
+Task --> TaskStatus
+Buffer "1" o-- "0..*" Task : slots
+Worker --> "0..1" Task : currentTask
+
+PlacementDispatcher --> Buffer : buffer
+PlacementDispatcher --> SelectionDispatcher : selectionDispatcher
+PlacementDispatcher --> StatisticsCollector : statistics
+SelectionDispatcher --> Buffer : buffer
+SelectionDispatcher --> "1..*" Worker : workers
+SelectionDispatcher --> EventCalendar : eventCalendar
+
+SimulationEngine --> "1..*" Source : sources
+SimulationEngine --> EventCalendar : eventCalendar
+SimulationEngine --> PlacementDispatcher : placementDispatcher
+SimulationEngine --> SelectionDispatcher : selectionDispatcher
+SimulationEngine --> StatisticsCollector : statistics
+
+ScheduledEvent <|-- TaskGeneratedEvent
+ScheduledEvent <|-- WorkerReleasedEvent
+ScheduledEvent --> EventType
+TaskGeneratedEvent --> "1" Source : source
+WorkerReleasedEvent --> "1" Worker : worker
+WorkerReleasedEvent --> "1" Task : task
+EventCalendar "1" o-- "0..*" ScheduledEvent : events
+
+StatisticsCollector "1" *-- "0..*" SourceStats : statsBySource
+
+@enduml

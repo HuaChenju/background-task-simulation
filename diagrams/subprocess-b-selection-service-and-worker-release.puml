@@ -1,6 +1,6 @@
 @startuml
 
-title Подпроцесс Б — выбор, обслуживание и освобождение worker
+title Подпроцесс Б — завершение обслуживания и распределение в текущем коде
 
 skinparam activity {
     BackgroundColor White
@@ -11,132 +11,73 @@ skinparam activity {
 }
 skinparam ArrowColor Black
 
-|Диспетчер выбора|
-
+|SimulationEngine / PlacementDispatcher|
 start
-
-if (Причина запуска подпроцесса?) then (worker освободился)
+if (Причина запуска?) then (WORKER_RELEASED)
+    |SimulationEngine|
+    :Обработать WorkerReleasedEvent;\nВызвать event.worker.finishProcessing(currentTime);
 
     |Worker|
+    :Проверить наличие currentTask;\nВызвать task.markCompleted(currentTime);\nУстановить COMPLETED и completedAt;
+    :Установить currentTask = null;\nВернуть завершённую задачу движку;
 
-    :Получить событие WORKER_RELEASED;
-    :Завершить обработку\nтекущей задачи;
-    :Установить задаче\nсостояние COMPLETED;
-    :Записать completedAt;
-    :Освободить worker;
+    |SimulationEngine|
+    :Вызвать statistics.recordCompleted(task, worker);
 
-    |Сбор статистики|
+    |StatisticsCollector|
+    :Прочитать временные отметки;\nВычислить w = serviceStartedAt - bufferEnteredAt;\nВычислить s = completedAt - serviceStartedAt;
+    :Увеличить completedCount источника;\nНакопить w, w², s, s² в его SourceStats;
+    :Увеличить busyTimeByWorker[worker.id] на s;
 
-    :Зафиксировать завершение задачи;
-    :Обновить время занятости worker;
-    :Учесть время ожидания,\nобслуживания и пребывания задачи;
-
-    |Диспетчер выбора|
-
-    :Получить уведомление\nоб освобождении worker;
-
-else (добавлена задача)
-
-    :Получить уведомление\nо появлении задачи в буфере;
-
+    |SimulationEngine|
+    :Вызвать selectionDispatcher.dispatchAvailableTasks(currentTime);
+else (задача помещена)
+    |PlacementDispatcher|
+    :После buffer.put и учёта вытеснения\nвызвать selectionDispatcher.dispatchAvailableTasks(currentTime);
 endif
 
-|Буфер|
+|SelectionDispatcher|
+repeat
+    :Вызвать findFreeWorkerInd();\nПроверить worker по кольцу от workerPointer\nчерез isFree();\nПолучить индекс первого свободного или null;
 
-if (В буфере есть задачи?) then (да)
+    if (workerInd найден?) then (да)
+        |Buffer|
+        :Выполнить extractHighestPriority();\nПропускать пустые позиции;\nСравнить задачи по priority, bufferEnteredAt, id;
 
-    |Диспетчер выбора|
+        note right
+        Д2Б4: меньшее priority — выше приоритет.
+        В текущем main priority равно номеру источника.
+        При равенстве — FIFO, затем меньший глобальный id.
+        end note
 
-    if (Есть свободный worker?) then (да)
+        if (Задача найдена?) then (да)
+            :Сохранить выбранную задачу;\nЗаписать null в её позицию;\nВернуть задачу; putPointer не менять;
 
-        while (В буфере есть задачи\nи есть свободные worker?) is (да)
-
-            :Начать поиск свободного worker\nс текущего workerPointer;
-            :Найти первого свободного worker\nпо кольцу Д2П2;
-            :Сдвинуть workerPointer\nна позицию после выбранного worker;
-
-            |Буфер|
-
-            :Определить источник\nс наиболее высоким приоритетом;
-            :Среди задач этого источника\nвыбрать первую по FIFO;
-            :Извлечь одну выбранную задачу\nиз буфера по Д2Б4;
-
-            note right
-            Меньшее значение priority
-            означает более высокий приоритет.
-
-            Среди задач одного источника
-            выбирается задача с наименьшим
-            bufferEnteredAt.
-            end note
-
-            |Диспетчер выбора|
-
-            :Передать выбранную задачу\nвыбранному worker;
+            |SelectionDispatcher|
+            :Получить workers[workerInd];\nВызвать worker.startProcessing(task, currentTime);
 
             |Worker|
+            :Проверить, что currentTask == null;\nВызвать task.markProcessing(currentTime);\nСохранить задачу в currentTask;
+            :Сгенерировать duration по ПЗ1:\n-meanServiceTime * ln(1 - U), U в [0, 1);\nВернуть endTime = currentTime + duration;
 
-            :Установить задаче\nсостояние PROCESSING;
-            :Записать serviceStartedAt;
-            :Сгенерировать время обслуживания\nпо экспоненциальному закону ПЗ1;
-            :Вычислить completionTime:\ncurrentTime + serviceDuration;
-            :Начать обработку задачи;
+            |SelectionDispatcher|
+            :workerPointer = (workerInd + 1) % workersCnt;
 
-            |Сбор статистики|
-
-            :Зафиксировать начало обслуживания;
-
-            |Календарь событий|
-
-            :Добавить событие WORKER_RELEASED;
-            :Записать в событие worker,\nзадачу и completionTime;
-
-            |Диспетчер выбора|
-
-        endwhile (нет)
-
-        :Завершить распределение задач;
-
-    else (нет)
-
-        |Буфер|
-
-        :Оставить задачи в буфере\nдо освобождения worker;
-
+            |EventCalendar|
+            :Добавить WorkerReleasedEvent(endTime, worker, task);
+        else (буфер пуст)
+            |Buffer|
+            :Вернуть null из extractHighestPriority();
+        endif
+    else (все worker заняты)
+        |SelectionDispatcher|
+        :Получить null из findFreeWorkerInd();\nОжидающие задачи остаются в буфере;
     endif
 
-else (нет)
+    |SelectionDispatcher|
+repeat while (Найдены и worker, и задача?) is (да) not (нет)
 
-    |Worker|
-
-    :Оставить свободные worker\nв состоянии ожидания;
-
-endif
-
-|Диспетчер выбора|
-
-:Вернуться в основной\nсобытийный цикл;
-
+:Завершить dispatchAvailableTasks обычным return;\nВернуться вызывающей стороне;
 stop
-
-legend
-Подпроцесс может запускаться по двум причинам:
-
-1. В буфере появилась новая задача.
-2. Worker завершил обслуживание и освободился.
-
-Д2Б4 — выбор одной задачи источника
-с наиболее высоким приоритетом.
-Среди задач одного источника применяется FIFO.
-
-Д2П2 — поиск свободного worker по кольцу,
-начиная с текущего workerPointer.
-
-ПЗ1 — экспоненциальный закон обслуживания.
-
-Цикл распределения продолжается, пока одновременно:
-— в буфере имеются задачи;
-— имеются свободные worker.
-endlegend
 
 @enduml

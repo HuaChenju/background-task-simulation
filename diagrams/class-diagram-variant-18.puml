@@ -1,6 +1,6 @@
 @startuml
 
-title Диаграмма классов — система обработки фоновых задач
+title Диаграмма классов — текущая реализация системы обработки фоновых задач
 
 skinparam classAttributeIconSize 0
 left to right direction
@@ -19,44 +19,42 @@ enum EventType {
 }
 
 class Task {
-    - id: int
-    - sourceId: int
-    - priority: int
-    - createdAt: double
-    - bufferEnteredAt: double
-    - serviceStartedAt: double
-    - completedAt: double
-    - rejectedAt: double
-    - status: TaskStatus
+    + id: Int {readOnly}
+    + sourceId: Int {readOnly}
+    + priority: Int {readOnly}
+    + createdAt: Double {readOnly}
+    + status: TaskStatus
+    + bufferEnteredAt: Double?
+    + serviceStartedAt: Double?
+    + completedAt: Double?
+    + rejectedAt: Double?
 
-    + markBuffered(time: double): void
-    + markProcessing(time: double): void
-    + markCompleted(time: double): void
-    + markRejected(time: double): void
+    + markBuffered(time: Double): Unit
+    + markProcessing(time: Double): Unit
+    + markCompleted(time: Double): Unit
+    + markRejected(time: Double): Unit
 }
 
 class Source {
-    - id: int
-    - priority: int
-    - minInterval: double
-    - maxInterval: double
-    - generatedCount: int
+    + id: Int {readOnly}
+    + priority: Int {readOnly}
+    - minInterval: Double
+    - maxInterval: Double
 
-    + generateTask(time: double): Task
-    + getNextGenerationTime(time: double): double
+    + generateTask(taskId: Int, time: Double): Task
+    + getNextGenerationTime(time: Double): Double
 }
 
 class Buffer {
-    - capacity: int
-    - slots: Task[]
-    - putPointer: int
+    - capacity: Int
+    - slots: MutableList<Task?>
+    + putPointer: Int
+    - taskComparator: Comparator<Task>
 
-    + findFreeSlot(): int
-    + put(task: Task, position: int): void
-    + ejectUnderPointer(): Task
-    + hasTasks(): boolean
-    + extractHighestPriority(): Task
-    + isFull(): boolean
+    + put(task: Task, time: Double): Task?
+    + extractHighestPriority(): Task?
+    + snapshot(): List<Task?>
+    - replaceUnderPointer(task: Task, time: Double): Task
 }
 
 class PlacementDispatcher {
@@ -64,189 +62,193 @@ class PlacementDispatcher {
     - selectionDispatcher: SelectionDispatcher
     - statistics: StatisticsCollector
 
-    + placeTask(task: Task, time: double): void
+    + placeTask(task: Task, time: Double): Unit
 }
 
 class SelectionDispatcher {
     - buffer: Buffer
-    - workers: Worker[]
-    - workerPointer: int
+    - workers: List<Worker>
     - eventCalendar: EventCalendar
-    - statistics: StatisticsCollector
+    + workerPointer: Int
+    - workersCnt: Int
 
-    + onTaskAdded(time: double): void
-    + onWorkerReleased(time: double): void
-    - dispatchAvailableTasks(time: double): void
-    - findFreeWorkerByRing(): Worker
+    + dispatchAvailableTasks(time: Double): Unit
+    - findFreeWorkerInd(): Int?
 }
 
 class Worker {
-    - id: int
-    - currentTask: Task
-    - busy: boolean
-    - busyFrom: double
-    - totalBusyTime: double
-    - meanServiceTime: double
+    + id: Int {readOnly}
+    - meanServiceTime: Double
+    + currentTask: Task?
 
-    + isFree(): boolean
-    + startProcessing(task: Task, time: double): double
-    + finishProcessing(time: double): Task
-    - generateServiceDuration(): double
+    + isFree(): Boolean
+    + startProcessing(task: Task, time: Double): Double
+    + finishProcessing(time: Double): Task
+    - generateServiceDuration(): Double
 }
 
 abstract class ScheduledEvent {
-    - time: double
-    - sequenceNumber: long
-
-    + getTime(): double
-    + getType(): EventType
-    + execute(engine: SimulationEngine): void
+    + time: Double {readOnly}
+    {abstract} + type: EventType
+    + sequenceNumber: Int
 }
 
 class TaskGeneratedEvent {
-    - source: Source
-
-    + getType(): EventType
-    + execute(engine: SimulationEngine): void
+    + source: Source {readOnly}
+    + type: EventType {readOnly}
 }
 
 class WorkerReleasedEvent {
-    - worker: Worker
-    - task: Task
-
-    + getType(): EventType
-    + execute(engine: SimulationEngine): void
+    + worker: Worker {readOnly}
+    + task: Task {readOnly}
+    + type: EventType {readOnly}
 }
 
 class EventCalendar {
-    - events: ScheduledEvent[]
-    - nextSequenceNumber: long
+    - eventComparator: Comparator<ScheduledEvent>
+    - events: PriorityQueue<ScheduledEvent>
+    - nextSequenceNumber: Int
 
-    + add(event: ScheduledEvent): void
-    + next(): ScheduledEvent
-    + isEmpty(): boolean
+    + add(event: ScheduledEvent): Unit
+    + next(): ScheduledEvent?
+    + cancelTaskGeneration(): Boolean
+    + snapshot(): List<ScheduledEvent>
 }
 
 class SimulationEngine {
-    - currentTime: double
-    - sources: Source[]
-    - workers: Worker[]
+    - sources: List<Source>
     - eventCalendar: EventCalendar
     - placementDispatcher: PlacementDispatcher
     - selectionDispatcher: SelectionDispatcher
     - statistics: StatisticsCollector
+    - taskLimit: Int
+    + currentTime: Double
+    - generatedTaskCount: Int
 
-    + initialize(): void
-    + step(): void
-    + run(untilTime: double): void
-    ~ processTaskGenerated(event: TaskGeneratedEvent): void
-    ~ processWorkerReleased(event: WorkerReleasedEvent): void
+    + step(): ScheduledEvent?
+    + run(): Unit
+    - processTaskGenerated(event: TaskGeneratedEvent): Unit
+    - processWorkerReleased(event: WorkerReleasedEvent): Unit
 }
 
 class StatisticsCollector {
-    - generatedCount: int
-    - rejectedCount: int
-    - completedCount: int
-    - generatedBySource: Map
-    - rejectedBySource: Map
-    - completedBySource: Map
-    - workerBusyTime: Map
+    - statsBySource: MutableMap<Int, SourceStats>
+    - busyTimeByWorker: MutableMap<Int, Double>
 
-    + recordGenerated(task: Task): void
-    + recordRejected(task: Task): void
-    + recordServiceStart(task: Task, worker: Worker): void
-    + recordCompleted(task: Task, worker: Worker): void
+    + recordGenerated(task: Task): Int
+    + recordRejected(task: Task): Int
+    + recordCompleted(task: Task, worker: Worker): Unit
+    + getGeneratedCount(sourceId: Int): Int
+    + getRejectedCount(sourceId: Int): Int
+    + getCompletedCount(sourceId: Int): Int
+    + getRejectProbability(sourceId: Int): Double?
+    + getAverageWaitingTime(sourceId: Int): Double?
+    + getAverageServiceTime(sourceId: Int): Double?
+    + getAverageSystemTime(sourceId: Int): Double?
+    + getWaitingTimeVariance(sourceId: Int): Double?
+    + getServiceTimeVariance(sourceId: Int): Double?
+    + getWorkerUtilization(workerId: Int, totalTime: Double): Double?
+    - getOrCreateSourceStats(sourceId: Int): SourceStats
+}
 
-    + getRejectProbability(sourceId: int): double
-    + getAverageSystemTime(sourceId: int): double
-    + getAverageWaitingTime(sourceId: int): double
-    + getAverageServiceTime(sourceId: int): double
-    + getWorkerUtilization(workerId: int): double
+class "StatisticsCollector.SourceStats" as SourceStats <<private nested>> {
+    + generatedCount: Int
+    + rejectedCount: Int
+    + completedCount: Int
+    + waitingTimeSum: Double
+    + waitingTimeSquaredSum: Double
+    + serviceTimeSum: Double
+    + serviceTimeSquaredSum: Double
+}
+
+class MainKt <<file facade>> {
+    {static} + main(): Unit
+    {static} - runAutomatic(engine: SimulationEngine): Unit
+    {static} - runStepByStep(engine: SimulationEngine,\n  calendar: EventCalendar, buffer: Buffer,\n  workers: List<Worker>,\n  selectionDispatcher: SelectionDispatcher,\n  sources: List<Source>, statistics: StatisticsCollector): Unit
+    {static} - printStatistics(statistics: StatisticsCollector,\n  sources: List<Source>, workers: List<Worker>,\n  currentTime: Double): Unit
+    {static} - eventLabel(event: ScheduledEvent): String
+    {static} - percentageLabel(value: Double?): String
+    {static} - taskLabel(task: Task?): String
 }
 
 ScheduledEvent <|-- TaskGeneratedEvent
 ScheduledEvent <|-- WorkerReleasedEvent
-
+ScheduledEvent --> EventType
 TaskGeneratedEvent --> "1" Source
 WorkerReleasedEvent --> "1" Worker
 WorkerReleasedEvent --> "1" Task
-
-ScheduledEvent --> EventType
-ScheduledEvent ..> SimulationEngine : выполняется движком
-
+Task --> TaskStatus
 Source ..> Task : создаёт
-
+Buffer "1" o-- "0..*" Task : позиции с задачами или null
+Worker --> "0..1" Task : текущая задача
 PlacementDispatcher --> Buffer
-PlacementDispatcher --> SelectionDispatcher : уведомляет
-PlacementDispatcher --> StatisticsCollector
-PlacementDispatcher ..> Task
-
-SelectionDispatcher --> Buffer
+PlacementDispatcher --> SelectionDispatcher : вызывает распределение
+PlacementDispatcher --> StatisticsCollector : учитывает вытеснение
+SelectionDispatcher --> Buffer : извлекает задачу
 SelectionDispatcher --> "1..*" Worker
-SelectionDispatcher --> EventCalendar : планирует события
-SelectionDispatcher --> StatisticsCollector
-
-Buffer "1" o-- "0..*" Task : хранит
-Worker --> "0..1" Task : обрабатывает
-
+SelectionDispatcher --> EventCalendar : планирует освобождение
 SimulationEngine --> "1..*" Source
-SimulationEngine --> "1..*" Worker
 SimulationEngine --> EventCalendar
 SimulationEngine --> PlacementDispatcher
 SimulationEngine --> SelectionDispatcher
 SimulationEngine --> StatisticsCollector
-
 EventCalendar "1" o-- "0..*" ScheduledEvent
+StatisticsCollector "1" *-- "0..*" SourceStats : по sourceId
+StatisticsCollector ..> Task : читает временные отметки
+StatisticsCollector ..> Worker : получает id
+MainKt ..> Source : создаёт
+MainKt ..> Worker : создаёт и отображает
+MainKt ..> Buffer : создаёт и отображает
+MainKt ..> EventCalendar : создаёт и отображает
+MainKt ..> StatisticsCollector : создаёт и выводит статистику
+MainKt ..> SelectionDispatcher : создаёт и отображает указатель
+MainKt ..> PlacementDispatcher : создаёт
+MainKt ..> SimulationEngine : создаёт и запускает
+MainKt ..> Task : формирует подпись
+MainKt ..> ScheduledEvent : формирует описание события
 
-Task --> TaskStatus
-
-note right of EventCalendar
-События упорядочиваются по следующим правилам:
-1. Сначала по возрастанию времени.
-2. При одинаковом времени освобождение worker
-   обрабатывается раньше генерации новой задачи.
-3. Если время и тип одинаковы, используется
-   порядковый номер sequenceNumber.
-
-Порядковый номер обеспечивает одинаковый
-и воспроизводимый порядок обработки событий.
+note top of Source
+ИБ — бесконечные источники.
+ИЗ2 — равномерные интервалы генерации.
+Приоритеты: Billing = 1, HR = 2, Analytics = 3.
 end note
 
 note bottom of Buffer
-Д1ОЗ1 — постановка по кольцу:
-поиск свободного места начинается с putPointer.
-
-Д1ОО1 — отказ под указателем:
-если буфер заполнен, задача под putPointer
-выбивается, а новая задача занимает её место.
-
-После постановки задачи putPointer
-переходит на следующую позицию.
+Д1ОЗ1 — поиск места по кольцу от putPointer;
+указатель сдвигается за занятую позицию.
+Д1ОО1 — при полном буфере вытесняется задача под putPointer;
+новая принимается, указатель сдвигается на одну позицию.
+put возвращает вытесненную задачу или null.
+Д2Б4 — одна задача: меньшее priority, затем FIFO
+по bufferEnteredAt; при равенстве — меньший глобальный id.
+Извлечение не меняет putPointer; пустой буфер даёт null.
 end note
 
 note bottom of SelectionDispatcher
-Д2Б4 — выбор одной задачи по приоритету источника:
-сначала выбирается задача источника
-с наиболее высоким приоритетом.
-
-Если приоритет одинаковый, применяется FIFO:
-выбирается задача с наименьшим bufferEnteredAt.
-
-Д2П2 — выбор worker по кольцу:
-поиск начинается с workerPointer.
-
-После назначения задачи workerPointer
-переходит на позицию после выбранного worker.
+Д2П2 — свободный worker ищется по кольцу от workerPointer.
+Указатель сдвигается за выбранного только после назначения.
+Распределение продолжается, пока есть задачи и свободные worker.
 end note
 
-note bottom of ScheduledEvent
-В календаре находятся только события,
-которые переводят модельное время вперёд:
-генерация задачи и освобождение worker.
+note bottom of Worker
+ПЗ1 — экспоненциальное время обслуживания
+со средним meanServiceTime.
+end note
 
-Постановка в буфер, выбивание, выбор задачи
-и начало обработки выполняются сразу
-как последствия календарного события.
+note right of EventCalendar
+Порядок событий: time, type, sequenceNumber.
+При равном времени освобождение предшествует генерации.
+end note
+
+note top of SimulationEngine
+taskLimit — общий лимит созданных задач всех источников.
+После него генерации отменяются, оставшиеся задачи дообслуживаются.
+end note
+
+note bottom of StatisticsCollector
+Временные показатели — по завершённым задачам.
+Для пошаговой загрузки main добавляет прошедшую часть
+текущего обслуживания к накопленному времени занятости.
 end note
 
 @enduml

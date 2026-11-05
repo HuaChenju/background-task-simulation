@@ -1,6 +1,6 @@
 @startuml
 
-title Общая схема событийного моделирования
+title Общая схема — обычный и пошаговый режимы текущей программы
 
 skinparam activity {
     BackgroundColor White
@@ -11,90 +11,114 @@ skinparam activity {
 }
 skinparam ArrowColor Black
 
-|Движок моделирования|
-
+|MainKt|
 start
+:Прочитать и проверить режим;\n1 — обычный, 2 — пошаговый;
+:Задать лимит создаваемых задач taskLimit;
+:Создать источники, worker, буфер, календарь,\nстатистику и диспетчеры с общими ссылками;
+:Создать SimulationEngine\nс taskLimit и ссылками на участников;
 
-:Установить модельное время в 0;
-:Создать источники, буфер,\nworker, диспетчеры и статистику;
-:Установить putPointer\nи workerPointer в начальные позиции;
+|SimulationEngine|
+:В конструкторе установить currentTime = 0,\ngeneratedTaskCount = 0;\nПроверить taskLimit > 0 и непустые sources;
 
-|Календарь событий|
+|Source|
+:Для каждого источника вычислить\ngetNextGenerationTime(0.0) по ИЗ2;
 
-:Добавить первые события\nTASK_GENERATED для всех источников;
+|EventCalendar|
+:Добавить первые TaskGeneratedEvent;\nНазначать sequenceNumber в add;
 
-|Движок моделирования|
+|MainKt|
+if (Режим 1?) then (да)
+    :Вызвать runAutomatic(engine);\nОн вызывает engine.run();
+else (режим 2)
+    :Вызвать runStepByStep(engine, calendar, buffer,\nworkers, selectionDispatcher, sources, statistics);
+endif
 
-while (Есть события и не достигнуто\nусловие завершения?) is (да)
+|SimulationEngine / MainKt|
+repeat
+    :Вызвать engine.step();
 
-    |Календарь событий|
-
-    :Извлечь ближайшее событие;
+    |EventCalendar|
+    :Выполнить next():\nизвлечь ближайшее событие через poll;
 
     note right
-    События выбираются:
-    1. по возрастанию времени;
-    2. WORKER_RELEASED обрабатывается
-       раньше TASK_GENERATED
-       при одинаковом времени;
-    3. при остальных совпадениях
-       используется sequenceNumber.
+    Порядок: time, type, sequenceNumber.
+    Время не убывает.
+    При совпадении времени WORKER_RELEASED
+    предшествует TASK_GENERATED.
+    Пустая очередь возвращает null.
     end note
 
-    |Движок моделирования|
+    |SimulationEngine|
+    if (Событие получено?) then (да)
+        :Установить currentTime = event.time;
 
-    :Установить currentTime\nравным времени события;
+        if (Класс события?) then (TaskGeneratedEvent)
+            :Выполнить подпроцесс А:\nгенерация, постановка в буфер\nи вызов распределения;
+        else (WorkerReleasedEvent)
+            :Выполнить подпроцесс Б\nс причиной «освобождение worker»:\nзавершение, статистика и распределение;
+        endif
 
-    if (Какой тип события?) then (TASK_GENERATED)
+        :Вернуть обработанное событие из step;
 
-        :Выполнить подпроцесс А\n«Генерация и постановка задачи»;
+        |MainKt|
+        if (Пошаговый режим?) then (да)
+            :Вывести номер шага, currentTime\nи eventLabel обработанного события;
+            :Вывести buffer.snapshot(), buffer.putPointer,\nзадачи worker и selectionDispatcher.workerPointer;
+            :Вывести calendar.snapshot() таблицей:\nвремя, eventLabel, sequenceNumber;
+            :Вызвать printStatistics(statistics, sources,\nworkers, engine.currentTime);\nВывести текущую статистику;
 
-        note right
-        Подпроцесс А показан
-        на второй диаграмме.
+            note right
+            Та же функция вызывается в конце обоих режимов.
+            Счётчики, процент отказов, средние времена,
+            дисперсии и загрузка worker.
+            Средние и дисперсии — по завершённым задачам.
+            К загрузке из коллектора main добавляет
+            прошедшую часть текущего обслуживания / currentTime.
+            eventLabel указывает источник генерации либо
+            worker, номер завершаемой задачи и её источник.
+            end note
 
-        В конце подпроцесса А
-        вызывается подпроцесс Б
-        для попытки назначения
-        задач свободным worker.
-        end note
-
-    else (WORKER_RELEASED)
-
-        :Выполнить подпроцесс Б\n«Выбор, обслуживание\nи освобождение worker»;
-
-        note right
-        Подпроцесс Б показан
-        на третьей диаграмме.
-        end note
-
+            :Ожидать Enter;
+        else (нет)
+            |SimulationEngine / MainKt|
+            :Продолжить автоматический цикл;
+        endif
+    else (календарь пуст)
+        |SimulationEngine|
+        :Вернуть null из step;
     endif
 
-    :Сформировать состояние текущего шага:\nисточники, буфер, worker,\nуказатели и статистика;
+    |SimulationEngine / MainKt|
+repeat while (step вернул событие?) is (да) not (нет)
 
-endwhile (нет)
+note right
+Достижение taskLimit отменяет только генерации.
+Освобождения worker и назначения ожидающих задач
+продолжаются до полного опустошения системы.
+Оба режима используют одну реализацию step.
+end note
 
-|Сбор статистики|
+|MainKt|
+:Вывести время завершения engine.currentTime;
+:Вызвать printStatistics(statistics, sources,\nworkers, engine.currentTime);
 
-:Рассчитать вероятность отказа\nдля каждого источника;
-:Рассчитать среднее время ожидания,\nобслуживания и пребывания в системе;
-:Рассчитать загрузку каждого worker;
+|StatisticsCollector|
+:Получить счётчики и вероятность отказа\nдля каждого источника;
+:Получить средние ожидание, обслуживание,\nпребывание и дисперсии ожидания и обслуживания;
+:Получить загрузку каждого worker\nс totalTime = engine.currentTime;
 
-|Движок моделирования|
+note right
+Временные показатели рассчитаны по завершённым задачам.
+При отсутствии данных методы возвращают null,
+main выводит «нет данных».
+Коллектор учитывает завершённые обслуживания.
+В конце прогона все worker уже свободны,
+добавка за текущую задачу равна нулю.
+end note
 
-:Вывести итоговые результаты;
-
+|MainKt|
+:Напечатать итоговую статистику;\nОтказы и загрузку вывести в процентах\nс двумя знаками после запятой;
 stop
-
-legend
-TASK_GENERATED — источник должен создать новую задачу.
-
-WORKER_RELEASED — worker закончил обслуживание задачи.
-
-Подпроцесс А — генерация и постановка задачи в буфер.
-
-Подпроцесс Б — завершение обслуживания,
-выбор задачи и назначение свободного worker.
-endlegend
 
 @enduml
